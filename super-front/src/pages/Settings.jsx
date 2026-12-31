@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { API_URL } from '../api/config';
 import { useParams, useNavigate } from 'react-router-dom';
+import InstagramBotSettings from '../components/InstagramBotSettings';
 
 function Settings() {
   // Estilos de animação injetados
@@ -20,6 +21,7 @@ function Settings() {
   const tabSlugs = {
     'geral': 'Geral',
     'integracoes': 'Integrações',
+    'atendente-ig': 'Atendente IG',
     'jarvis': 'Jarvis',
     'equipe': 'Equipe',
     'faturamento': 'Faturamento',
@@ -30,6 +32,7 @@ function Settings() {
   const reverseSlugs = {
     'Geral': 'geral',
     'Integrações': 'integracoes',
+    'Atendente IG': 'atendente-ig',
     'Jarvis': 'jarvis',
     'Equipe': 'equipe',
     'Faturamento': 'faturamento',
@@ -286,7 +289,7 @@ function Settings() {
     setConfirmModal({ show: true, title, message, onConfirm });
   };
 
-  const tabs = ['Geral', 'Integrações', 'Jarvis', 'Equipe', 'Faturamento', 'Notificações', 'Segurança'];
+  const tabs = ['Geral', 'Integrações', 'Atendente IG', 'Jarvis', 'Equipe', 'Faturamento', 'Notificações', 'Segurança'];
 
   // Controle de carregamento de dados por aba
   useEffect(() => {
@@ -1582,6 +1585,9 @@ Aqui você tem liberdade total para tabelas e Markdown, mas É PROIBIDO O USO DE
             </div>
           </div>
         );
+
+      case 'Atendente IG':
+        return <InstagramBotSettings showNotification={showNotification} />;
 
       default:
         return null;
