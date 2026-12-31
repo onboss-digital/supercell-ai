@@ -632,9 +632,12 @@ app.post('/api/webhooks/whatsapp', async (req, res) => {
   // --- LÓGICA INSTAGRAM DIRECT ---
   if (body.object === 'instagram') {
     try {
-      const entry = body.entry[0];
-      if (entry.messaging && entry.messaging[0]) {
-        const msg = entry.messaging[0];
+      const entry = body.entry?.[0];
+      const msg =
+        (entry?.messaging && entry.messaging[0]) ||
+        (entry?.changes?.[0]?.field === 'messages' ? entry.changes[0].value : null);
+
+      if (msg) {
         console.log('[DEBUG INSTAGRAM] Msg Object:', JSON.stringify(msg, null, 2));
         const senderId = msg.sender.id;
         const recipientId = msg.recipient.id;
