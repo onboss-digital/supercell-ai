@@ -44,6 +44,8 @@ function InstagramBotSettings({ showNotification }) {
   const [mercadoPhoneUnitId, setMercadoPhoneUnitId] = useState('2436');
   const [autoPauseOnHumanReply, setAutoPauseOnHumanReply] = useState(true);
   const [humanTakeoverMinutes, setHumanTakeoverMinutes] = useState(120);
+  const [followUpEnabled, setFollowUpEnabled] = useState(true);
+  const [followUpDelays, setFollowUpDelays] = useState([45, 240, 600, 1260]);
   const [weeklySchedule, setWeeklySchedule] = useState(DEFAULT_SCHEDULE);
 
   const [scheduleStatus, setScheduleStatus] = useState(null);
@@ -81,6 +83,10 @@ function InstagramBotSettings({ showNotification }) {
         setMercadoPhoneUnitId(data.mercadoPhoneUnitId || '2436');
         setAutoPauseOnHumanReply(data.autoPauseOnHumanReply !== false);
         setHumanTakeoverMinutes(data.humanTakeoverMinutes || 120);
+        setFollowUpEnabled(data.followUpEnabled !== false);
+        if (Array.isArray(data.followUpDelays) && data.followUpDelays.length === 4) {
+          setFollowUpDelays(data.followUpDelays);
+        }
         if (data.weeklySchedule) setWeeklySchedule(data.weeklySchedule);
         setScheduleStatus(data.scheduleStatus || null);
         if (data.integrations) setIntegrations(data.integrations);
@@ -156,6 +162,8 @@ function InstagramBotSettings({ showNotification }) {
           mercadoPhoneUnitId,
           autoPauseOnHumanReply,
           humanTakeoverMinutes: Number(humanTakeoverMinutes || 120),
+          followUpEnabled,
+          followUpDelays: followUpDelays.map(Number),
           weeklySchedule
         })
       });
@@ -510,6 +518,53 @@ function InstagramBotSettings({ showNotification }) {
 
         <div style={{ padding: '0.9rem 1rem', borderRadius: '0.75rem', background: 'rgba(16, 185, 129, 0.08)', border: '1px solid rgba(16, 185, 129, 0.25)', fontSize: '0.8rem', color: '#10B981', fontWeight: '700', marginBottom: '1.5rem' }}>
           Proteção ativa no servidor: IMEI, IMEI2, número de série, fornecedor e preço de custo são removidos no backend antes de qualquer dado ir para a IA.
+        </div>
+
+        {/* FUNIL DE FOLLOW-UP AUTOMÁTICO (4 TOQUES EM 24H) */}
+        <div style={{ padding: '1.25rem', borderRadius: '1rem', background: 'var(--color-surface)', border: '1px solid var(--color-surface-container-low)', marginBottom: '1.5rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '1rem' }}>
+            <div>
+              <div style={{ fontWeight: '900', fontSize: '0.95rem' }}>Funil de Follow-up Automático (4 Toques em 24h)</div>
+              <div style={{ fontSize: '0.78rem', color: 'var(--color-on-surface-variant)', marginTop: '0.2rem' }}>
+                Retoma clientes que pararam de responder dentro da janela de 24h da Meta e dentro do turno da IA.
+              </div>
+            </div>
+            <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontWeight: '800', fontSize: '0.82rem' }}>
+              <input
+                type="checkbox"
+                checked={followUpEnabled}
+                onChange={(e) => setFollowUpEnabled(e.target.checked)}
+                style={{ width: '17px', height: '17px', cursor: 'pointer' }}
+              />
+              <span>{followUpEnabled ? 'Follow-up Ativo' : 'Follow-up Desligado'}</span>
+            </label>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '0.75rem', opacity: followUpEnabled ? 1 : 0.5 }}>
+            {[
+              { idx: 0, label: 'TOQUE 1 (DESTRAVE - MIN)' },
+              { idx: 1, label: 'TOQUE 2 (OBJEÇÃO - MIN)' },
+              { idx: 2, label: 'TOQUE 3 (ESCASSEZ - MIN)' },
+              { idx: 3, label: 'TOQUE 4 (BREAK-UP - MIN)' }
+            ].map((step) => (
+              <div key={step.idx} style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                <label style={{ fontSize: '0.68rem', fontWeight: '800', color: 'var(--color-on-surface-variant)' }}>{step.label}</label>
+                <input
+                  type="number"
+                  min="5"
+                  max="1380"
+                  disabled={!followUpEnabled}
+                  value={followUpDelays[step.idx]}
+                  onChange={(e) => {
+                    const next = [...followUpDelays];
+                    next[step.idx] = e.target.value;
+                    setFollowUpDelays(next);
+                  }}
+                  style={{ ...inputStyle, padding: '0.55rem 0.75rem' }}
+                />
+              </div>
+            ))}
+          </div>
         </div>
 
         <button

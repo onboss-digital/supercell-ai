@@ -32,6 +32,11 @@ import {
   processIncomingInstagramAutoReply,
   sendInstagramDirectMessage
 } from './instagramAgent.js';
+import {
+  DEFAULT_FOLLOWUP_DELAYS,
+  normalizeFollowUpDelays,
+  processInstagramFollowUps
+} from './instagramFollowUp.js';
 const { Pool } = pg;
 let pdfParser = PDFParse; // Agora usamos a função exportada corretamente
 
@@ -302,7 +307,12 @@ const initDb = async () => {
     await pool.query('ALTER TABLE "Lead" ADD COLUMN IF NOT EXISTS "aiPaused" BOOLEAN DEFAULT false;');
     await pool.query('ALTER TABLE "Lead" ADD COLUMN IF NOT EXISTS "aiPausedUntil" TIMESTAMP;');
     await pool.query('ALTER TABLE "Lead" ADD COLUMN IF NOT EXISTS "interestedProduct" TEXT;');
+    await pool.query('ALTER TABLE "Lead" ADD COLUMN IF NOT EXISTS "followUpStage" INTEGER DEFAULT 0;');
+    await pool.query('ALTER TABLE "Lead" ADD COLUMN IF NOT EXISTS "lastFollowUpAt" TIMESTAMP;');
+    await pool.query('ALTER TABLE "Lead" ADD COLUMN IF NOT EXISTS "lastLeadMessageAt" TIMESTAMP;');
     await pool.query('ALTER TABLE "Message" ADD COLUMN IF NOT EXISTS "sentByAi" BOOLEAN DEFAULT false;');
+    await pool.query('ALTER TABLE "InstagramBotConfig" ADD COLUMN IF NOT EXISTS "followUpEnabled" BOOLEAN DEFAULT true;');
+    await pool.query('ALTER TABLE "InstagramBotConfig" ADD COLUMN IF NOT EXISTS "followUpDelays" JSONB;');
 
     await pool.query(
       `INSERT INTO "InstagramBotConfig" (
@@ -810,9 +820,12 @@ app.post('/api/webhooks/whatsapp', async (req, res) => {
             [igMessageText, messageSender, leadId, messageId]
           );
 
-          // Se houve inserção (result.rows.length > 0) e é do cliente, incrementa o contador
+          // Se houve inserção (result.rows.length > 0) e é do cliente, incrementa o contador e reseta o funil de follow-up
           if (result.rows.length > 0 && !isFromPage) {
-            await pool.query('UPDATE "Lead" SET "hasUnread" = TRUE, "unreadCount" = "unreadCount" + 1 WHERE id = $1', [leadId]);
+            await pool.query(
+              'UPDATE "Lead" SET "hasUnread" = TRUE, "unreadCount" = "unreadCount" + 1, "followUpStage" = 0, "lastLeadMessageAt" = NOW() WHERE id = $1',
+              [leadId]
+            );
             shouldAutoReply = true;
           } else if (result.rows.length > 0 && isFromPage) {
             // Resposta feita por humano direto na caixa do Instagram -> pausa IA temporariamente
@@ -3632,6 +3645,8 @@ app.get('/api/instagram-bot/config', async (req, res) => {
       mercadoPhoneUnitId: process.env.MERCADOPHONE_UNIT_ID || '2436',
       autoPauseOnHumanReply: true,
       humanTakeoverMinutes: 120,
+      followUpEnabled: true,
+      followUpDelays: DEFAULT_FOLLOWUP_DELAYS,
       weeklySchedule: createDefaultWeeklySchedule()
     };
 
@@ -3672,18 +3687,21 @@ app.post('/api/instagram-bot/config', async (req, res) => {
     mercadoPhoneUnitId,
     autoPauseOnHumanReply,
     humanTakeoverMinutes,
+    followUpEnabled,
+    followUpDelays,
     weeklySchedule
   } = req.body;
 
   try {
     const normalizedSchedule = normalizeWeeklySchedule(weeklySchedule);
+    const normalizedDelays = normalizeFollowUpDelays(followUpDelays);
     const tz = (timezone || 'America/Rio_Branco').trim();
 
     const updated = await pool.query(
       `INSERT INTO "InstagramBotConfig" (
         id, enabled, timezone, model, "welcomeMessage", "systemPrompt", "mercadoPhoneUnitId",
-        "autoPauseOnHumanReply", "humanTakeoverMinutes", "weeklySchedule", "updatedAt"
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+        "autoPauseOnHumanReply", "humanTakeoverMinutes", "followUpEnabled", "followUpDelays", "weeklySchedule", "updatedAt"
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
       ON CONFLICT (id) DO UPDATE SET
         enabled = EXCLUDED.enabled,
         timezone = EXCLUDED.timezone,
@@ -3693,6 +3711,8 @@ app.post('/api/instagram-bot/config', async (req, res) => {
         "mercadoPhoneUnitId" = EXCLUDED."mercadoPhoneUnitId",
         "autoPauseOnHumanReply" = EXCLUDED."autoPauseOnHumanReply",
         "humanTakeoverMinutes" = EXCLUDED."humanTakeoverMinutes",
+        "followUpEnabled" = EXCLUDED."followUpEnabled",
+        "followUpDelays" = EXCLUDED."followUpDelays",
         "weeklySchedule" = EXCLUDED."weeklySchedule",
         "updatedAt" = NOW()
       RETURNING *`,
@@ -3706,6 +3726,8 @@ app.post('/api/instagram-bot/config', async (req, res) => {
         mercadoPhoneUnitId ? String(mercadoPhoneUnitId) : null,
         autoPauseOnHumanReply !== false,
         Number(humanTakeoverMinutes || 120),
+        followUpEnabled !== false,
+        JSON.stringify(normalizedDelays),
         JSON.stringify(normalizedSchedule)
       ]
     );
@@ -3829,6 +3851,10 @@ app.patch('/api/instagram-bot/leads/:id/ai-pause', async (req, res) => {
 app.use((req, res) => {
   console.log(`⚠️ Rota não encontrada: ${req.method} ${req.url}`);
   res.status(404).json({ error: 'Rota não encontrada no servidor backend', path: req.url });
+});
+
+cron.schedule('*/5 * * * *', () => {
+  processInstagramFollowUps({ pool }).catch(err => console.error('[CRON FOLLOWUP ERROR]', err));
 });
 
 app.listen(PORT, '0.0.0.0', () => {
