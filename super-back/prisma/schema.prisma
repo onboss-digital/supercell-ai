@@ -183,6 +183,9 @@ model Lead {
   aiPaused          Boolean   @default(false)
   aiPausedUntil     DateTime?
   interestedProduct String?
+  followUpStage     Int       @default(0)
+  lastFollowUpAt    DateTime?
+  lastLeadMessageAt DateTime?
   lastInteractionAt DateTime? @default(now())
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
@@ -210,6 +213,8 @@ model InstagramBotConfig {
   mercadoPhoneUnitId   String?
   autoPauseOnHumanReply Boolean @default(true)
   humanTakeoverMinutes Int      @default(120)
+  followUpEnabled      Boolean  @default(true)
+  followUpDelays       Json?
   weeklySchedule       Json
   updatedAt            DateTime @updatedAt
 }
