@@ -164,3 +164,52 @@ model JarvisMessage {
   content   String   @db.Text
   createdAt DateTime @default(now())
 }
+
+model Lead {
+  id                String    @id @default(uuid())
+  name              String?
+  phone             String    @unique
+  status            String    @default("Novo")
+  adAccountId       String?
+  adName            String?
+  adsetName         String?
+  campaignName      String?
+  platform          String    @default("instagram")
+  instagramHandle   String?
+  profilePic        String?
+  tags              String[]  @default([])
+  hasUnread         Boolean   @default(false)
+  unreadCount       Int       @default(0)
+  aiPaused          Boolean   @default(false)
+  aiPausedUntil     DateTime?
+  interestedProduct String?
+  lastInteractionAt DateTime? @default(now())
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  messages          Message[]
+}
+
+model Message {
+  id        String   @id @default(uuid())
+  content   String   @db.Text
+  sender    String
+  leadId    String
+  mid       String?  @unique
+  sentByAi  Boolean  @default(false)
+  createdAt DateTime @default(now())
+  lead      Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+}
+
+model InstagramBotConfig {
+  id                   String   @id @default("default")
+  enabled              Boolean  @default(true)
+  timezone             String   @default("America/Rio_Branco")
+  model                String   @default("gpt-4o-mini")
+  welcomeMessage       String   @db.Text
+  systemPrompt         String   @db.Text
+  mercadoPhoneUnitId   String?
+  autoPauseOnHumanReply Boolean @default(true)
+  humanTakeoverMinutes Int      @default(120)
+  weeklySchedule       Json
+  updatedAt            DateTime @updatedAt
+}

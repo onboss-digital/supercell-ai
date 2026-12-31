@@ -13,6 +13,25 @@ import { calcularLucroReal } from './product_costs.js';
 import cron from 'node-cron';
 import multer from 'multer';
 import { PDFParse } from 'pdf-parse';
+import {
+  listMercadoPhoneStores,
+  searchMercadoPhoneInventory,
+  isMercadoPhoneConfigured
+} from './mercadoPhoneInventory.js';
+import {
+  createDefaultWeeklySchedule,
+  DEFAULT_INSTAGRAM_SYSTEM_PROMPT,
+  DEFAULT_WELCOME_MESSAGE,
+  evaluateInstagramSchedule,
+  normalizeWeeklySchedule
+} from './instagramSchedule.js';
+import {
+  getCleanMetaToken,
+  getMetaPageCredentials,
+  generateInstagramAgentReply,
+  processIncomingInstagramAutoReply,
+  sendInstagramDirectMessage
+} from './instagramAgent.js';
 const { Pool } = pg;
 let pdfParser = PDFParse; // Agora usamos a função exportada corretamente
 
@@ -231,6 +250,79 @@ const initDb = async () => {
     `);
     await pool.query('INSERT INTO "NotificationConfig" (id, topic, url, enabled, "dailyReportTime") VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING', ['default', 'supercell_performance_report', 'https://ntfy.sh', true, '19:00']);
 
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS "Lead" (
+        "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        "name" TEXT,
+        "phone" TEXT UNIQUE NOT NULL,
+        "status" TEXT DEFAULT 'Novo',
+        "adAccountId" TEXT,
+        "adName" TEXT,
+        "adsetName" TEXT,
+        "campaignName" TEXT,
+        "platform" TEXT DEFAULT 'instagram',
+        "instagramHandle" TEXT,
+        "profilePic" TEXT,
+        "tags" TEXT[] DEFAULT '{}',
+        "hasUnread" BOOLEAN DEFAULT false,
+        "unreadCount" INTEGER DEFAULT 0,
+        "aiPaused" BOOLEAN DEFAULT false,
+        "aiPausedUntil" TIMESTAMP,
+        "interestedProduct" TEXT,
+        "lastInteractionAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        "updatedAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS "Message" (
+        "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        "content" TEXT NOT NULL,
+        "sender" TEXT NOT NULL,
+        "leadId" UUID NOT NULL REFERENCES "Lead"("id") ON DELETE CASCADE,
+        "mid" TEXT UNIQUE,
+        "sentByAi" BOOLEAN DEFAULT false,
+        "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS "InstagramBotConfig" (
+        "id" TEXT PRIMARY KEY,
+        "enabled" BOOLEAN DEFAULT true,
+        "timezone" TEXT DEFAULT 'America/Rio_Branco',
+        "model" TEXT DEFAULT 'gpt-4o-mini',
+        "welcomeMessage" TEXT NOT NULL,
+        "systemPrompt" TEXT NOT NULL,
+        "mercadoPhoneUnitId" TEXT,
+        "autoPauseOnHumanReply" BOOLEAN DEFAULT true,
+        "humanTakeoverMinutes" INTEGER DEFAULT 120,
+        "weeklySchedule" JSONB NOT NULL,
+        "updatedAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+
+    await pool.query('ALTER TABLE "Lead" ADD COLUMN IF NOT EXISTS "aiPaused" BOOLEAN DEFAULT false;');
+    await pool.query('ALTER TABLE "Lead" ADD COLUMN IF NOT EXISTS "aiPausedUntil" TIMESTAMP;');
+    await pool.query('ALTER TABLE "Lead" ADD COLUMN IF NOT EXISTS "interestedProduct" TEXT;');
+    await pool.query('ALTER TABLE "Message" ADD COLUMN IF NOT EXISTS "sentByAi" BOOLEAN DEFAULT false;');
+
+    await pool.query(
+      `INSERT INTO "InstagramBotConfig" (
+        id, enabled, timezone, model, "welcomeMessage", "systemPrompt", "mercadoPhoneUnitId", "autoPauseOnHumanReply", "humanTakeoverMinutes", "weeklySchedule", "updatedAt"
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+      ON CONFLICT (id) DO NOTHING`,
+      [
+        'default',
+        true,
+        'America/Rio_Branco',
+        'gpt-4o-mini',
+        DEFAULT_WELCOME_MESSAGE,
+        DEFAULT_INSTAGRAM_SYSTEM_PROMPT,
+        process.env.MERCADOPHONE_UNIT_ID || '2436',
+        true,
+        120,
+        JSON.stringify(createDefaultWeeklySchedule())
+      ]
+    );
+
     console.log('✅ Banco de Dados Preparado.');
   } catch (err) {
     console.error('❌ Erro ao inicializar banco:', err);
@@ -272,7 +364,7 @@ export async function checkGoalsProgress(type) {
     }
 
     if (type === 'lead' && dailyLeadsGoal > 0) {
-      const leadsCountRes = { rows: [{ count: "0" }] };
+      const leadsCountRes = await pool.query('SELECT COUNT(*) FROM "Lead" WHERE "createdAt"::date = $1', [today]);
       const leadsCount = parseInt(leadsCountRes.rows[0].count);
 
       if (leadsCount === dailyLeadsGoal) {
@@ -570,10 +662,8 @@ app.post('/api/webhooks/whatsapp', async (req, res) => {
         }
 
         // 1. DETERMINAR QUEM É QUEM (Lead ou Página)
-        // Se o sender for o mesmo ID que já temos em algum lead, é o lead.
-        // Mas na primeira vez, não sabemos. Geralmente o entry.id é o ID da Página.
         const pageId = entry.id;
-        const isFromPage = senderId === pageId;
+        const isFromPage = senderId === pageId || Boolean(msg.message?.is_echo);
         const leadIdForQuery = isFromPage ? recipientId : senderId;
 
         if (!META_TOKEN) {
@@ -707,6 +797,7 @@ app.post('/api/webhooks/whatsapp', async (req, res) => {
           await checkGoalsProgress('lead');
         }
           
+        let shouldAutoReply = false;
         if (igMessageText) {
           const messageSender = isFromPage ? 'agent' : 'lead';
           
@@ -719,9 +810,33 @@ app.post('/api/webhooks/whatsapp', async (req, res) => {
           // Se houve inserção (result.rows.length > 0) e é do cliente, incrementa o contador
           if (result.rows.length > 0 && !isFromPage) {
             await pool.query('UPDATE "Lead" SET "hasUnread" = TRUE, "unreadCount" = "unreadCount" + 1 WHERE id = $1', [leadId]);
+            shouldAutoReply = true;
+          } else if (result.rows.length > 0 && isFromPage) {
+            // Resposta feita por humano direto na caixa do Instagram -> pausa IA temporariamente
+            const botCfgRes = await pool.query('SELECT "autoPauseOnHumanReply", "humanTakeoverMinutes" FROM "InstagramBotConfig" WHERE id = $1', ['default']);
+            const botCfg = botCfgRes.rows[0];
+            if (botCfg?.autoPauseOnHumanReply) {
+              const mins = Number(botCfg.humanTakeoverMinutes || 120);
+              await pool.query(
+                `UPDATE "Lead" SET "aiPausedUntil" = NOW() + ($1 || ' minutes')::interval, "updatedAt" = NOW() WHERE id = $2`,
+                [String(mins), leadId]
+              );
+              console.log(`[IG BOT] Humano respondeu no Direct — IA pausada por ${mins} min para ${name}.`);
+            }
           }
         }
         console.log(`✅ Mensagem Instagram Processada (${isFromPage ? 'Agente' : 'Lead'}): ${name}`);
+
+        if (shouldAutoReply) {
+          processIncomingInstagramAutoReply({
+            pool,
+            leadId,
+            recipientId: leadIdForQuery,
+            senderName: name,
+            incomingText: igMessageText,
+            createNotification
+          }).catch(err => console.error('[IG BOT ASYNC ERROR]', err));
+        }
       }
       return res.sendStatus(200);
     } catch (err) {
@@ -2990,7 +3105,7 @@ app.get('/api/leads', async (req, res) => {
     const r = await pool.query(`
       SELECT l.*, a.name as "adAccountName",
         (SELECT content FROM "Message" WHERE "leadId" = l.id ORDER BY "createdAt" DESC LIMIT 1) as "lastMessage"
-      FROM (SELECT 1 as dummy) l 
+      FROM "Lead" l 
       LEFT JOIN "AdAccount" a ON l."adAccountId" = a.id 
       ORDER BY l."lastInteractionAt" DESC
     `);
@@ -3027,11 +3142,11 @@ app.get('/api/leads/stats', async (req, res) => {
   try {
     const today = new Date().toISOString().split('T')[0];
     
-    const leadsHoje = { rows: [{ count: "0" }] };
+    const leadsHoje = await pool.query('SELECT COUNT(*) FROM "Lead" WHERE "createdAt"::date = $1', [today]);
     const vendasHoje = await pool.query('SELECT COUNT(*), SUM("valorTotal") FROM "Sale" WHERE "createdAt"::date = $1', [today]);
     
     // Calcula conversão geral (Simplificado)
-    const totalLeads = { rows: [{ count: "0" }] };
+    const totalLeads = await pool.query('SELECT COUNT(*) FROM "Lead"');
     const totalVendas = await pool.query('SELECT COUNT(*) FROM "Sale"');
     const conversao = totalLeads.rows[0].count > 0 ? (totalVendas.rows[0].count / totalLeads.rows[0].count) * 100 : 0;
 
@@ -3113,7 +3228,7 @@ app.post('/api/leads/:id/messages', async (req, res) => {
 
   try {
     // 1. Busca o Lead para saber a plataforma e o ID de destino
-    const leadRes = { rows: [] };
+    const leadRes = await pool.query('SELECT * FROM "Lead" WHERE id = $1', [id]);
     if (leadRes.rows.length === 0) return res.status(404).json({ error: 'Lead não encontrado' });
 
     const lead = leadRes.rows[0];
@@ -3165,9 +3280,21 @@ app.post('/api/leads/:id/messages', async (req, res) => {
         [content, id, metaMid]
       );
       
-      // Automação de Status: Muda para 'Em Atendimento' se for a primeira resposta
-      if (lead.status === 'Novo') {
-        await pool.query('UPDATE "Lead" SET status = $1, "updatedAt" = NOW() WHERE id = $2', ['Em Atendimento', id]);
+      // Automação de Status: Muda para 'Em Atendimento' e pausa IA se humano respondeu
+      const nextStatus = lead.status === 'Novo' ? 'Em Atendimento' : lead.status;
+      const botCfgRes = await pool.query('SELECT "autoPauseOnHumanReply", "humanTakeoverMinutes" FROM "InstagramBotConfig" WHERE id = $1', ['default']);
+      const botCfg = botCfgRes.rows[0];
+      if (botCfg?.autoPauseOnHumanReply) {
+        const mins = Number(botCfg.humanTakeoverMinutes || 120);
+        await pool.query(
+          `UPDATE "Lead" SET status = $1, "lastInteractionAt" = NOW(), "aiPausedUntil" = NOW() + ($2 || ' minutes')::interval, "updatedAt" = NOW() WHERE id = $3`,
+          [nextStatus, String(mins), id]
+        );
+      } else {
+        await pool.query(
+          'UPDATE "Lead" SET status = $1, "lastInteractionAt" = NOW(), "updatedAt" = NOW() WHERE id = $2',
+          [nextStatus, id]
+        );
       }
 
       return res.json(msgRes.rows[0]);
@@ -3499,6 +3626,216 @@ app.get('/api/leads/:id/messages', async (req, res) => {
     res.json(result.rows);
   } catch (error) {
     res.status(500).json({ error: error.message });
+  }
+});
+
+// ---------------------------------------------------------
+// ATENDENTE VIRTUAL INSTAGRAM (HORÁRIO LOCAL + ESTOQUE MERCADO PHONE)
+// ---------------------------------------------------------
+
+app.get('/api/instagram-bot/config', async (req, res) => {
+  try {
+    const cfgRes = await pool.query('SELECT * FROM "InstagramBotConfig" WHERE id = $1', ['default']);
+    const config = cfgRes.rows[0] || {
+      id: 'default',
+      enabled: true,
+      timezone: 'America/Rio_Branco',
+      model: 'gpt-4o-mini',
+      welcomeMessage: DEFAULT_WELCOME_MESSAGE,
+      systemPrompt: DEFAULT_INSTAGRAM_SYSTEM_PROMPT,
+      mercadoPhoneUnitId: process.env.MERCADOPHONE_UNIT_ID || '2436',
+      autoPauseOnHumanReply: true,
+      humanTakeoverMinutes: 120,
+      weeklySchedule: createDefaultWeeklySchedule()
+    };
+
+    const scheduleStatus = evaluateInstagramSchedule(config);
+    let metaInfo = null;
+    if (getCleanMetaToken()) {
+      try {
+        const creds = await getMetaPageCredentials();
+        metaInfo = { pageId: creds.pageId, pageName: creds.pageName, igBusinessId: creds.igBusinessId };
+      } catch (e) {
+        metaInfo = { error: e.message };
+      }
+    }
+
+    res.json({
+      ...config,
+      scheduleStatus,
+      integrations: {
+        openAiConfigured: Boolean(process.env.OPENAI_API_KEY),
+        metaConfigured: Boolean(getCleanMetaToken()),
+        metaInfo,
+        mercadoPhoneConfigured: isMercadoPhoneConfigured()
+      }
+    });
+  } catch (err) {
+    console.error('Erro ao buscar config do Atendente IG:', err);
+    res.status(500).json({ error: 'Erro ao buscar configuração do Atendente IG' });
+  }
+});
+
+app.post('/api/instagram-bot/config', async (req, res) => {
+  const {
+    enabled,
+    timezone,
+    model,
+    welcomeMessage,
+    systemPrompt,
+    mercadoPhoneUnitId,
+    autoPauseOnHumanReply,
+    humanTakeoverMinutes,
+    weeklySchedule
+  } = req.body;
+
+  try {
+    const normalizedSchedule = normalizeWeeklySchedule(weeklySchedule);
+    const tz = (timezone || 'America/Rio_Branco').trim();
+
+    const updated = await pool.query(
+      `INSERT INTO "InstagramBotConfig" (
+        id, enabled, timezone, model, "welcomeMessage", "systemPrompt", "mercadoPhoneUnitId",
+        "autoPauseOnHumanReply", "humanTakeoverMinutes", "weeklySchedule", "updatedAt"
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
+      ON CONFLICT (id) DO UPDATE SET
+        enabled = EXCLUDED.enabled,
+        timezone = EXCLUDED.timezone,
+        model = EXCLUDED.model,
+        "welcomeMessage" = EXCLUDED."welcomeMessage",
+        "systemPrompt" = EXCLUDED."systemPrompt",
+        "mercadoPhoneUnitId" = EXCLUDED."mercadoPhoneUnitId",
+        "autoPauseOnHumanReply" = EXCLUDED."autoPauseOnHumanReply",
+        "humanTakeoverMinutes" = EXCLUDED."humanTakeoverMinutes",
+        "weeklySchedule" = EXCLUDED."weeklySchedule",
+        "updatedAt" = NOW()
+      RETURNING *`,
+      [
+        'default',
+        Boolean(enabled),
+        tz,
+        model || 'gpt-4o-mini',
+        welcomeMessage || DEFAULT_WELCOME_MESSAGE,
+        systemPrompt || DEFAULT_INSTAGRAM_SYSTEM_PROMPT,
+        mercadoPhoneUnitId ? String(mercadoPhoneUnitId) : null,
+        autoPauseOnHumanReply !== false,
+        Number(humanTakeoverMinutes || 120),
+        JSON.stringify(normalizedSchedule)
+      ]
+    );
+
+    res.json({
+      message: 'Configuração do Atendente Instagram salva com sucesso',
+      config: updated.rows[0],
+      scheduleStatus: evaluateInstagramSchedule(updated.rows[0])
+    });
+  } catch (err) {
+    console.error('Erro ao salvar config do Atendente IG:', err);
+    res.status(500).json({ error: 'Erro ao salvar configuração do Atendente IG' });
+  }
+});
+
+app.get('/api/instagram-bot/stores', async (req, res) => {
+  try {
+    const data = await listMercadoPhoneStores();
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/instagram-bot/inventory/preview', async (req, res) => {
+  try {
+    const { q = '', cor = '', gb = '', estado = '', unitId = '' } = req.query;
+    const result = await searchMercadoPhoneInventory({
+      query: String(q),
+      cor: String(cor),
+      armazenamento: String(gb),
+      estado: String(estado),
+      unitId: unitId ? String(unitId) : null,
+      limit: 30
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/instagram-bot/simulate', async (req, res) => {
+  try {
+    const { message, history = [], senderName = 'Cliente Teste', ignoreSchedule = false } = req.body;
+    if (!message || !String(message).trim()) {
+      return res.status(400).json({ error: 'Digite uma mensagem para simular.' });
+    }
+
+    const cfgRes = await pool.query('SELECT * FROM "InstagramBotConfig" WHERE id = $1', ['default']);
+    const config = cfgRes.rows[0] || {
+      enabled: true,
+      timezone: 'America/Rio_Branco',
+      model: 'gpt-4o-mini',
+      welcomeMessage: DEFAULT_WELCOME_MESSAGE,
+      systemPrompt: DEFAULT_INSTAGRAM_SYSTEM_PROMPT,
+      mercadoPhoneUnitId: process.env.MERCADOPHONE_UNIT_ID || '2436',
+      weeklySchedule: createDefaultWeeklySchedule()
+    };
+
+    const scheduleInfo = evaluateInstagramSchedule(config);
+    if (!ignoreSchedule && !scheduleInfo.isAiActive) {
+      return res.json({
+        blockedBySchedule: true,
+        scheduleInfo,
+        replyText: null,
+        message: `Neste horário (${scheduleInfo.formattedTime} em ${scheduleInfo.timezone}) a IA está em silêncio: ${scheduleInfo.reason}.`
+      });
+    }
+
+    const result = await generateInstagramAgentReply({
+      pool,
+      senderName,
+      historyMessages: history,
+      incomingText: String(message),
+      config,
+      scheduleInfo,
+      dryRun: true
+    });
+
+    res.json({
+      blockedBySchedule: false,
+      scheduleInfo,
+      ...result
+    });
+  } catch (err) {
+    console.error('Erro no simulador IG:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/instagram-bot/leads', async (req, res) => {
+  try {
+    const r = await pool.query(`
+      SELECT id, name, phone, status, tags, "aiPaused", "aiPausedUntil", "interestedProduct", "lastInteractionAt", "unreadCount"
+      FROM "Lead"
+      WHERE platform = 'instagram'
+      ORDER BY "lastInteractionAt" DESC
+      LIMIT 30
+    `);
+    res.json(r.rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/instagram-bot/leads/:id/ai-pause', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { aiPaused } = req.body;
+    await pool.query(
+      'UPDATE "Lead" SET "aiPaused" = $1, "aiPausedUntil" = NULL, "updatedAt" = NOW() WHERE id = $2',
+      [Boolean(aiPaused), id]
+    );
+    res.json({ success: true, aiPaused: Boolean(aiPaused) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
