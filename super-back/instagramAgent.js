@@ -219,7 +219,23 @@ export async function generateInstagramAgentReply({
 
   const hasAgentRepliedBefore = historyMessages.some(m => m.sender === 'agent');
 
-  const systemInstruction = `${customPrompt}
+  let trainingRulesBlock = '';
+  if (pool) {
+    try {
+      const rulesRes = await pool.query(
+        'SELECT trigger, correction FROM "InstagramTrainingRule" WHERE active = TRUE ORDER BY "createdAt" ASC'
+      );
+      if (rulesRes.rows.length > 0) {
+        trainingRulesBlock =
+          '\n\nAPRENDIZADOS E CORREÇÕES DA LOJA (PRIORIDADE MÁXIMA — SIGA À RISCA):\n' +
+          rulesRes.rows.map((r, i) => `${i + 1}. Quando o cliente disser/perguntar: "${r.trigger}" -> Responda/siga esta orientação: ${r.correction}`).join('\n');
+      }
+    } catch {
+      // tabela ainda não existe ou erro transitório
+    }
+  }
+
+  const systemInstruction = `${customPrompt}${trainingRulesBlock}
 
 CONTEXTO DA SESSÃO ATUAL:
 - Nome do cliente no Instagram: ${senderName}

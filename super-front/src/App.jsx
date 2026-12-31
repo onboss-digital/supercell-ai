@@ -6,6 +6,7 @@ import Dashboard from './pages/Dashboard';
 import AdsAnalysis from './pages/AdsAnalysis';
 import Funnel from './pages/Funnel';
 import Messages from './pages/Messages';
+import Training from './pages/Training';
 import Reports from './pages/Reports';
 import Settings from './pages/Settings';
 import Login from './pages/Login';
@@ -63,6 +64,7 @@ function App() {
           <Route path="/ads" element={<AdsAnalysis />} />
           <Route path="/funnel" element={<Funnel />} />
           <Route path="/mensagens" element={<Messages />} />
+          <Route path="/treinamento" element={<Training />} />
           <Route path="/crm" element={<Navigate to="/mensagens" replace />} />
           <Route path="/pdv" element={<PDV />} />
           <Route path="/reports" element={<Reports />} />
