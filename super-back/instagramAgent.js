@@ -336,6 +336,38 @@ TRAVAS DE SEGURANÇA INVIOLÁVEIS:
   };
 }
 
+async function transcribeInstagramAudio(audioUrl) {
+  if (!process.env.OPENAI_API_KEY || !audioUrl) return null;
+  try {
+    const audioRes = await fetch(audioUrl);
+    if (!audioRes.ok) {
+      throw new Error(`Falha ao baixar áudio (${audioRes.status})`);
+    }
+    const contentType = audioRes.headers.get('content-type') || 'audio/mp4';
+    const arrayBuffer = await audioRes.arrayBuffer();
+    const ext = contentType.includes('ogg') ? 'ogg' : (contentType.includes('mpeg') ? 'mp3' : 'm4a');
+
+    const formData = new FormData();
+    formData.append('file', new Blob([arrayBuffer], { type: contentType }), `audio.${ext}`);
+    formData.append('model', 'whisper-1');
+    formData.append('language', 'pt');
+
+    const whisperRes = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+      body: formData
+    });
+    const whisperData = await whisperRes.json();
+    if (whisperData.text) {
+      return whisperData.text.trim();
+    }
+    return null;
+  } catch (err) {
+    console.error('[IG BOT AUDIO ERROR]', err.message);
+    return null;
+  }
+}
+
 export async function processIncomingInstagramAutoReply({
   pool,
   leadId,
@@ -345,8 +377,21 @@ export async function processIncomingInstagramAutoReply({
   createNotification
 }) {
   try {
-    if (!incomingText || incomingText.startsWith('MEDIA:')) {
-      return { replied: false, reason: 'Mensagem sem texto (mídia ou vazia)' };
+    if (!incomingText) {
+      return { replied: false, reason: 'Mensagem vazia' };
+    }
+
+    let effectiveText = incomingText;
+    if (incomingText.startsWith('MEDIA:AUDIO:')) {
+      const audioUrl = incomingText.slice('MEDIA:AUDIO:'.length);
+      const transcribed = await transcribeInstagramAudio(audioUrl);
+      if (!transcribed) {
+        return { replied: false, reason: 'Não foi possível transcrever o áudio recebido' };
+      }
+      effectiveText = `[Áudio do cliente transcrito]: ${transcribed}`;
+      console.log(`🎙️ [IG BOT] Áudio transcrito de ${senderName}: "${transcribed}"`);
+    } else if (incomingText.startsWith('MEDIA:')) {
+      return { replied: false, reason: 'Mídia não suportada para resposta automática' };
     }
 
     const cfgRes = await pool.query('SELECT * FROM "InstagramBotConfig" WHERE id = $1', ['default']);
@@ -393,7 +438,7 @@ export async function processIncomingInstagramAutoReply({
       leadId,
       senderName,
       historyMessages: orderedHistory,
-      incomingText,
+      incomingText: effectiveText,
       config,
       scheduleInfo,
       createNotification,
