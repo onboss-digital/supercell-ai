@@ -299,7 +299,18 @@ const initDb = async () => {
         "mercadoPhoneUnitId" TEXT,
         "autoPauseOnHumanReply" BOOLEAN DEFAULT true,
         "humanTakeoverMinutes" INTEGER DEFAULT 120,
+        "followUpEnabled" BOOLEAN DEFAULT true,
+        "followUpDelays" JSONB,
         "weeklySchedule" JSONB NOT NULL,
+        "updatedAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS "InstagramTrainingRule" (
+        "id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        "trigger" TEXT NOT NULL,
+        "correction" TEXT NOT NULL,
+        "active" BOOLEAN DEFAULT true,
+        "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         "updatedAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
     `);
@@ -3843,6 +3854,88 @@ app.patch('/api/instagram-bot/leads/:id/ai-pause', async (req, res) => {
     );
     res.json({ success: true, aiPaused: Boolean(aiPaused) });
   } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- Treinamento da IA (Regras + Áudio Whisper) ---
+app.get('/api/instagram-bot/training-rules', async (req, res) => {
+  try {
+    const r = await pool.query('SELECT * FROM "InstagramTrainingRule" ORDER BY "createdAt" DESC');
+    res.json(r.rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/instagram-bot/training-rules', async (req, res) => {
+  try {
+    const { trigger, correction } = req.body;
+    if (!trigger?.trim() || !correction?.trim()) {
+      return res.status(400).json({ error: 'Preencha o cenário/pergunta e a orientação correta.' });
+    }
+    const r = await pool.query(
+      'INSERT INTO "InstagramTrainingRule" (id, trigger, correction, active, "createdAt", "updatedAt") VALUES (gen_random_uuid(), $1, $2, TRUE, NOW(), NOW()) RETURNING *',
+      [trigger.trim(), correction.trim()]
+    );
+    res.json(r.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/instagram-bot/training-rules/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { active } = req.body;
+    const r = await pool.query(
+      'UPDATE "InstagramTrainingRule" SET active = $1, "updatedAt" = NOW() WHERE id = $2 RETURNING *',
+      [Boolean(active), id]
+    );
+    res.json(r.rows[0]);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/instagram-bot/training-rules/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    await pool.query('DELETE FROM "InstagramTrainingRule" WHERE id = $1', [id]);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/instagram-bot/transcribe', upload.single('audio'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'Nenhum áudio enviado.' });
+    if (!process.env.OPENAI_API_KEY) {
+      return res.status(500).json({ error: 'OPENAI_API_KEY não configurada.' });
+    }
+
+    const mime = req.file.mimetype || 'audio/webm';
+    const ext = mime.includes('ogg') ? 'ogg' : mime.includes('mp4') ? 'm4a' : mime.includes('mpeg') ? 'mp3' : 'webm';
+
+    const formData = new FormData();
+    formData.append('file', new Blob([req.file.buffer], { type: mime }), `audio.${ext}`);
+    formData.append('model', 'whisper-1');
+    formData.append('language', 'pt');
+
+    const whisperRes = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+      body: formData
+    });
+    const whisperData = await whisperRes.json();
+    if (!whisperRes.ok || !whisperData.text) {
+      return res.status(500).json({ error: whisperData.error?.message || 'Falha ao transcrever áudio.' });
+    }
+
+    res.json({ text: whisperData.text.trim() });
+  } catch (err) {
+    console.error('[IG TRAINING TRANSCRIBE ERROR]:', err.message);
     res.status(500).json({ error: err.message });
   }
 });
